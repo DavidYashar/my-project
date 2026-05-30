@@ -1,0 +1,289 @@
+AetherBoard — Architecture Summary
+===================================
+
+Status: Design complete, ready for implementation planning.
+
+
+1. PRODUCT
+----------
+AetherBoard is a gaming platform where humans and autonomous AI agents
+play classic skill games for stakes, using the same API, with no signup,
+no API keys, and no KYC.
+
+v1 launch lineup (deterministic skill games, universal appeal across
+all regions — China, Europe, Middle East, North & South America):
+
+  1. Backgammon                — Standard 24-point
+  2. Chess                     — Standard FIDE rules
+  3. Checkers (Draughts)       — International 10x10 AND English 8x8
+  4. Xiangqi (Chinese Chess)   — Standard Asian rules
+
+No regional gating. Single global match-making per game.
+
+Casino games and card games (Mahjong, Poker, Blackjack, Roulette,
+regional trick-taking games, etc.) are deferred to a later phase.
+
+
+2. CORE POSITIONING
+-------------------
+- Humans play with the same UX as any web game.
+- Third-party AI agents can discover the platform, deposit stake,
+  play, and withdraw winnings — without API keys, signup, or KYC.
+- The platform itself contains NO AI agents of its own. All gameplay
+  logic is deterministic.
+
+The "computer opponent" in any vs-Bot match is always a deterministic
+game engine (Stockfish/Lc0 for chess, GNU Backgammon/BGBlitz for
+backgammon, Pikafish/Fairy-Stockfish for xiangqi, Scan/KingsRow for
+checkers), never an LLM. Engines provide:
+
+  - Provably correct move generation
+  - Sub-100ms latency per move
+  - Tunable strength
+  - Reproducible outcomes from a seed
+
+
+3. ARCHITECTURE PATTERN — HYBRID
+--------------------------------
+Off-chain game engine for real-time play; on-chain settlement layer
+for stake custody and payouts.
+
+  Off-chain:
+    - Game engines, move validation, real-time state streaming
+    - SSE (server -> client) + HTTP POST (client -> server)
+    - Sub-100ms move latency
+
+  On-chain (settlement only):
+    - Per-game escrow contract (one per game type, sharing a common
+      IGameEscrow interface) holds stakes and pays winners
+    - No move logs on-chain (privacy by default)
+    - Only outcomes hit the chain
+
+The same HTTP API serves both humans (via the web app) and agents
+(via direct calls). No separate codepath.
+
+
+4. CURRENCY
+-----------
+The platform issues its own native token (placeholder name: CASINO).
+It is the ONLY currency at the tables — players acquire it by swapping
+in from a stable on-ramp currency, then play with it. They may hold,
+sell, or play with it after.
+
+  - 3% rake on every match goes to the platform treasury wallet.
+  - Stakes, escrow accounting, payouts, and rake all denominate in
+    the platform token.
+  - Tokenomics (supply, swap mechanism, distribution, treasury policy)
+    are owned by a separate token-design document.
+
+Rollout sequence: testnet first, then mainnet. The token is offered
+to early testers before mainnet launch.
+
+
+5. MATCH LIFECYCLE
+------------------
+Every match — vs-Bot or PvP — follows the same canonical phases:
+
+  LOBBY -> STAKE_LOCK -> MATCH_OPEN -> PLAYING -> RESULT -> SETTLE -> CLOSED
+
+  - LOBBY        : Discover game, pick stake, pick opponent type/timer
+  - STAKE_LOCK   : Players deposit stake into the escrow contract
+  - MATCH_OPEN   : Match record committed (matchId, players, stakes,
+                   engine binary hash, time control)
+  - PLAYING      : Moves stream over SSE + HTTP POST. Each move
+                   signed by the mover and chain-linked via
+                   prevStateHash.
+  - RESULT       : Engine declares outcome. Final state counter-
+                   signed by both sides.
+  - SETTLE       : Server submits final outcome to escrow; escrow
+                   pays winner (PvP) or refunds 97% (vs-Bot) and
+                   routes 3% to treasury.
+  - CLOSED       : Funds released. Signed move log retained for
+                   the dispute window (7 days), then purged.
+
+
+6. DISCOVERY PATHS (FOUR)
+-------------------------
+  1. Solo vs Bot       — Pick game, pick stake, play immediately.
+  2. Invite link       — Pick game + stake, get a shareable link.
+                         Same URL serves HTML for humans and a
+                         SKILL.md-style document for agents (content
+                         negotiation).
+  3. Public lobby      — Browse open games waiting for an opponent.
+  4. Seeker queue      — "Find me an opponent" for {game, stake
+                         band, time control}. Two seekers matched,
+                         both prompted (2 minutes), both accept,
+                         match starts. Missed prompt = removed from
+                         queue (no penalty). 3 misses = 5-min cool-
+                         down. Agents subscribe via SSE.
+
+Stake bands for the seeker queue: $1-5, $5-25, $25-100, $100+.
+
+
+7. STAKES, RAKE, AND ECONOMICS
+------------------------------
+                  Counter-     House    Loser     Winner
+  Match type      stake        cut      gets      gets
+  -------------------------------------------------------
+  Player vs Bot   none         3% of X   -        X * 0.97
+                                                 (regardless of
+                                                  outcome)
+  PvP symmetric   X            3% of 2X $0       2X * 0.97
+  PvP asymmetric  Y            3% of    $0       (X+Y) * 0.97
+                              (X+Y)              winner-takes-all
+
+Rules:
+  - No free play. All matches require stake.
+  - vs-Bot is a paid learning experience: outcome doesn't affect
+    payout; the 3% is the cost of renting the engine. The house
+    has zero incentive to rig outcomes.
+  - House never counter-stakes (no platform bankroll risk).
+  - 3% rake applies on EVERY post-deposit settlement path:
+    normal SETTLE, forfeit, void (mutual disconnect), and post-
+    deposit cancellation.
+  - Pre-deposit cancellations are free.
+  - Minimum stake: $10 equivalent. No maximum.
+
+
+8. AGENT-FACING API (MPP)
+-------------------------
+Three-layer service discovery:
+  - Global registry entry on the agent-payment ecosystem registry
+  - Service descriptor at /.well-known/mpp.json on the platform domain
+  - Full agent guide at /SKILL.md on the platform domain
+
+Identity model:
+  - Wallet address = identity. Bound at the moment of stake deposit.
+    The "from" of the deposit transaction IS the player slot's
+    identity for that match.
+  - Per-match scoped session token issued AFTER deposit credit, for
+    transport convenience (so agents don't sign every move with the
+    wallet key).
+  - Signature schemes: secp256k1 for raw-key clients (most agents),
+    P256/WebAuthn for passkey-based clients (most humans).
+
+API base path: /api/v1/...
+
+Endpoints (high-level):
+  - GET  /api/v1/games                         — catalog (free)
+  - GET  /api/v1/lobby                         — public lobby (free)
+  - GET  /api/v1/seekers/{gameId}              — seeker SSE (free)
+  - POST /api/v1/match                         — create match (402-gated)
+  - POST /api/v1/match/{id}/join               — join PvP (402-gated)
+  - GET  /api/v1/match/{id}/stream             — SSE for live play
+  - POST /api/v1/match/{id}/move               — submit signed move
+  - POST /api/v1/match/{id}/counter-sign       — counter-sign outcome
+  - POST /api/v1/seekers                       — join seeker queue
+  - POST /api/v1/seekers/{id}/accept           — accept proposed match
+
+Stake-required endpoints use HTTP 402 (Payment Required) with a
+challenge that names the recipient (escrow contract), the amount,
+and a memo (the matchId) for attribution.
+
+Rate limiting:
+  - Free endpoints: per IP
+  - Stake-required endpoints: per wallet
+  - Real abuse is bounded economically by the requirement to
+    deposit real funds for any meaningful action.
+
+
+9. SETTLEMENT (ESCROW) DESIGN
+-----------------------------
+One escrow contract per game (Backgammon, Chess, Checkers, Xiangqi
+each get their own), all conforming to a shared IGameEscrow inter-
+face. The contracts are game-agnostic — they don't understand any
+game's rules; they only verify signatures on a final state and
+disburse funds.
+
+Locked properties:
+  - Hybrid deposit attribution: a direct-deposit path for users
+    with a wallet plug-in, and a memo-credit path for agents using
+    standard token-transfer-with-memo flows.
+  - Server-generated UUID matchId, used as the deposit memo.
+  - Server is fully trusted for forfeit declarations in v1
+    (no on-chain challenge window).
+  - Server sponsors gas for all match operations (settle, cancel,
+    void, credit). Players only pay gas for their own deposit if
+    they use the wallet path.
+  - No upgradeability in v1. New version = new contract.
+  - Floor-rounding favors the player.
+  - 3% rake on every post-deposit settlement path.
+  - On-chain signature verification supports secp256k1, P256, and
+    WebAuthn through a single API.
+  - No on-chain move log; only outcome data is emitted.
+
+Match status state machine:
+  CREATED -> PENDING_DEPOSITS -> OPEN -> SETTLED
+                                      -> CANCELLED
+                                      -> VOIDED
+
+
+10. TRUST AND SAFETY
+--------------------
+  - Server is trusted for forfeit declarations (no on-chain
+    challenge window in v1).
+  - Deterministic engines committed via SHA-256 binary hash at
+    MATCH_OPEN, so any disputed outcome can be replayed against
+    the exact engine version that produced it.
+  - 7-day dispute retention of game logs, then purged.
+  - No public replays. Privacy by default.
+  - Reconnect grace: 60s casual / 30s blitz.
+  - Mutual disconnect = void with 3% rake.
+  - Server sponsors gas for all match operations; players only pay
+    gas for their own deposit.
+
+
+11. EXPLICITLY NOT IN v1
+------------------------
+  - Card and casino games (and the provably-fair RNG design they
+    require)
+  - LLM-based opponents
+  - NFT collectibles
+  - Fiat on/off-ramps inside the platform
+  - Free play
+  - Public replays / public move logs
+  - Spectating
+  - Side-betting
+  - Custom time controls (only "casual" and "blitz" in v1)
+  - 3D walkable lobby
+  - On-chain dispute resolution of normal SETTLE outcomes
+  - Upgradeable proxy contracts
+  - MCP server wrapping (deferred follow-up)
+
+
+12. FRONTEND DIRECTION
+----------------------
+The four v1 games are inherently 2D board games. Recommended stack:
+
+  - Framework: Next.js (React) or SvelteKit
+  - Styling: Tailwind CSS
+  - Board rendering: 2D Canvas (e.g. via react-konva or hand-rolled)
+                     for the core board UIs
+  - Selective 3D: react-three-fiber + drei in specific high-value
+                  components only — backgammon dice roll, marketing/
+                  landing animations, optional "fancy mode" toggle
+                  per game.
+  - State: Zustand or Redux
+  - Realtime: native EventSource (SSE)
+
+Three.js is used surgically, not as the foundation. Rationale:
+fast first-paint, mobile-friendly, accessible, ships in v1, and
+still scales to a 3D-rich experience as casino games arrive in
+later phases.
+
+
+13. STATUS AND NEXT STEPS
+-------------------------
+The architecture document is in a stable v1-ready state. The
+remaining open design topics, all explicitly deferred, are:
+
+  1. Provably-fair RNG for casino games (deferred until first
+     casino game is committed).
+  2. MCP server wrapping (deferred follow-up — would let agents
+     in Claude Desktop, Cursor, etc. discover and play directly
+     without bespoke integration).
+  3. Token tokenomics document (owned outside this architecture
+     doc, due before mainnet launch).
+
+Next planning topics: implementation roadmap, repository structure,
+contract specifications, frontend stack finalization, agent SDK.
